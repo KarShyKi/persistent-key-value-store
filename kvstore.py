@@ -1,4 +1,4 @@
-"""Persistent key-value database."""
+"""Persistent key-value database with append-only storage."""
 
 import copy
 import json
@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 @dataclass
 class Entry:
-    """Represent a database record."""
+    """Represent a stored key, data type, value, and expiration."""
 
     key: str
     kind: str
@@ -21,13 +21,13 @@ class Entry:
 
 
 class Index:
-    """Custom linear index."""
+    """Maintain records using a custom list-based index."""
 
     def __init__(self):
         self.entries = []
 
     def get(self, key):
-        """Retrieve a nonexpired record."""
+        """Return the matching record if it has not expired."""
         for entry in self.entries:
             if entry.key == key:
                 if entry.expires is None or entry.expires > time.time():
@@ -36,16 +36,16 @@ class Index:
         return None
 
     def remove(self, key):
-        """Remove a record."""
+        """Remove the record matching the supplied key."""
         self.entries = [entry for entry in self.entries if entry.key != key]
 
     def put(self, entry):
-        """Insert or replace a record."""
+        """Insert a record, replacing any previous record with its key."""
         self.remove(entry.key)
         self.entries.append(entry)
 
     def apply(self, operations):
-        """Apply database operations."""
+        """Apply a sequence of committed storage operations."""
         for operation in operations:
             action = operation[0]
 
@@ -63,7 +63,7 @@ class Index:
 
 
 class Database:
-    """Manage persistent key-value storage."""
+    """Manage persistent storage and database commands."""
 
     def __init__(self, path="data.db"):
         self.index = Index()
@@ -77,7 +77,7 @@ class Database:
         self.replay()
 
     def replay(self):
-        """Recover persisted database records."""
+        """Recover committed records from the append-only database file."""
         valid_end = 0
 
         with open(self.path, "rb") as stream:
@@ -96,11 +96,11 @@ class Database:
 
     @property
     def active(self):
-        """Return the currently active index."""
+        """Return the transaction index when a transaction is active."""
         return self.staged if self.pending is not None else self.index
 
     def persist(self, operations):
-        """Persist committed operations to disk."""
+        """Append committed operations and synchronize them to disk."""
         if not operations:
             return
 
@@ -120,7 +120,7 @@ class Database:
         self.index.apply(operations)
 
     def write(self, operations):
-        """Persist or stage database operations."""
+        """Persist operations immediately or stage them in a transaction."""
         if self.pending is None:
             self.persist(operations)
 
@@ -129,16 +129,16 @@ class Database:
             self.staged.apply(copy.deepcopy(operations))
 
     def put(self, key, kind, value, expires=None):
-        """Create or replace a record."""
+        """Store a typed value with an optional expiration timestamp."""
         self.write([["put", key, kind, value, expires]])
 
     def close(self):
-        """Discard uncommitted transactions."""
+        """Discard uncommitted changes before closing the database."""
         self.pending = None
         self.staged = None
 
     def lookup(self, key, kind):
-        """Retrieve and validate a record."""
+        """Retrieve a record and verify its expected data type."""
         entry = self.active.get(key)
 
         if entry is not None and entry.kind != kind:
@@ -147,7 +147,7 @@ class Database:
         return entry
 
     def validate_arguments(self, command, args):
-        """Validate command arguments."""
+        """Validate argument counts before executing database commands."""
         fixed = [
             ("SET", 2),
             ("GET", 1),
@@ -165,6 +165,9 @@ class Database:
             ("LPUSH", 2),
             ("RPUSH", 2),
             ("LRANGE", 3),
+            ("LPOP", 1),
+            ("RPOP", 1),
+            ("LLEN", 1),
             ("INCR", 1),
             ("DECR", 1),
             ("FLUSHDB", 0),
@@ -176,7 +179,7 @@ class Database:
                 raise ValueError("wrong number of arguments")
 
     def execute(self, command, args):
-        """Execute a database command."""
+        """Execute a command and return its standard output response."""
         command = command.upper()
 
         self.validate_arguments(command, args)
@@ -187,7 +190,7 @@ class Database:
 
         if command == "GET":
             entry = self.lookup(args[0], "string")
-            return entry.value if entry else "ERR not found"
+            return entry.value if entry else ""
 
         if command == "DEL":
             exists = self.active.get(args[0]) is not None
@@ -222,7 +225,7 @@ class Database:
                 entry = self.active.get(key)
 
                 if entry is None or entry.kind != "string":
-                    results.append("ERR not found")
+                    results.append("(nil)")
                 else:
                     results.append(str(entry.value))
 
@@ -267,7 +270,9 @@ class Database:
             keys = sorted(
                 entry.key
                 for entry in self.active.entries
-                if start <= entry.key <= end and self.active.get(entry.key) is not None
+                if (not start or entry.key >= start)
+                and (not end or entry.key <= end)
+                and self.active.get(entry.key) is not None
             )
 
             return "\n".join(keys + ["END"])
@@ -374,6 +379,39 @@ class Database:
 
             return str(len(values))
 
+        if command in ("LPOP", "RPOP"):
+            key = args[0]
+            entry = self.lookup(key, "list")
+
+            if entry is None or not entry.value:
+                return "(nil)"
+
+            values = list(entry.value)
+
+            if command == "LPOP":
+                result = values.pop(0)
+
+            else:
+                result = values.pop()
+
+            if values:
+                self.put(
+                    key,
+                    "list",
+                    values,
+                    entry.expires,
+                )
+
+            else:
+                self.write([["del", key]])
+
+            return result
+
+        if command == "LLEN":
+            entry = self.lookup(args[0], "list")
+
+            return str(len(entry.value) if entry else 0)
+
         if command in ("INCR", "DECR"):
             entry = self.lookup(
                 args[0],
@@ -409,7 +447,7 @@ class Database:
 
 
 def main():
-    """Process standard input and output."""
+    """Read commands from STDIN and flush responses to STDOUT."""
 
     try:
         database = Database()
