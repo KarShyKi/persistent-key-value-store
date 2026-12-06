@@ -1,4 +1,4 @@
-"""Single-process append-only key-value database."""
+"""Persistent key-value database."""
 
 import copy
 import json
@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 @dataclass
 class Entry:
+    """Represent a database record."""
+
     key: str
     kind: str
     value: object
@@ -19,12 +21,13 @@ class Entry:
 
 
 class Index:
-    """Custom linear index without dictionaries or maps."""
+    """Custom linear index."""
 
     def __init__(self):
         self.entries = []
 
     def get(self, key):
+        """Retrieve a nonexpired record."""
         for entry in self.entries:
             if entry.key == key:
                 if entry.expires is None or entry.expires > time.time():
@@ -33,29 +36,34 @@ class Index:
         return None
 
     def remove(self, key):
+        """Remove a record."""
         self.entries = [entry for entry in self.entries if entry.key != key]
 
     def put(self, entry):
+        """Insert or replace a record."""
         self.remove(entry.key)
         self.entries.append(entry)
 
     def apply(self, operations):
-        for op in operations:
-            if op[0] == "clear":
+        """Apply database operations."""
+        for operation in operations:
+            action = operation[0]
+
+            if action == "clear":
                 self.entries.clear()
 
-            elif op[0] == "del":
-                self.remove(op[1])
+            elif action == "del":
+                self.remove(operation[1])
 
-            elif op[0] == "put":
-                self.put(Entry(*op[1:]))
+            elif action == "put":
+                self.put(Entry(*operation[1:]))
 
             else:
                 raise ValueError("invalid log operation")
 
 
 class Database:
-    """Persistent key-value database with append-only storage."""
+    """Manage persistent key-value storage."""
 
     def __init__(self, path="data.db"):
         self.index = Index()
@@ -63,15 +71,16 @@ class Database:
         self.staged = None
         self.path = path
 
-        # Create the database file if it does not exist.
         with open(path, "ab"):
             pass
 
-        # Rebuild the index using complete log records.
-        # Reading separately avoids append-mode positioning issues.
+        self.replay()
+
+    def replay(self):
+        """Recover persisted database records."""
         valid_end = 0
 
-        with open(path, "rb") as stream:
+        with open(self.path, "rb") as stream:
             for line in stream:
                 if not line.endswith(b"\n"):
                     break
@@ -79,20 +88,19 @@ class Database:
                 self.index.apply(json.loads(line))
                 valid_end += len(line)
 
-        # Remove an incomplete final record after an interrupted write.
-        if os.path.getsize(path) != valid_end:
-            with open(path, "r+b") as stream:
+        if os.path.getsize(self.path) != valid_end:
+            with open(self.path, "r+b") as stream:
                 stream.truncate(valid_end)
                 stream.flush()
                 os.fsync(stream.fileno())
 
     @property
     def active(self):
+        """Return the currently active index."""
         return self.staged if self.pending is not None else self.index
 
     def persist(self, operations):
-        """Immediately persist committed operations."""
-
+        """Persist committed operations to disk."""
         if not operations:
             return
 
@@ -102,9 +110,8 @@ class Database:
                 separators=(",", ":"),
             )
             + "\n"
-        ).encode()
+        ).encode("utf-8")
 
-        # Always append new records instead of overwriting old records.
         with open(self.path, "ab") as stream:
             stream.write(record)
             stream.flush()
@@ -113,8 +120,7 @@ class Database:
         self.index.apply(operations)
 
     def write(self, operations):
-        """Persist immediately or stage inside a transaction."""
-
+        """Persist or stage database operations."""
         if self.pending is None:
             self.persist(operations)
 
@@ -123,13 +129,16 @@ class Database:
             self.staged.apply(copy.deepcopy(operations))
 
     def put(self, key, kind, value, expires=None):
+        """Create or replace a record."""
         self.write([["put", key, kind, value, expires]])
 
     def close(self):
-        """Discard any uncommitted transaction."""
-        self.pending = self.staged = None
+        """Discard uncommitted transactions."""
+        self.pending = None
+        self.staged = None
 
     def lookup(self, key, kind):
+        """Retrieve and validate a record."""
         entry = self.active.get(key)
 
         if entry is not None and entry.kind != kind:
@@ -137,10 +146,8 @@ class Database:
 
         return entry
 
-    def execute(self, command, args):
-        command = command.upper()
-
-        # Validate argument counts before changing the database.
+    def validate_arguments(self, command, args):
+        """Validate command arguments."""
         fixed = [
             ("SET", 2),
             ("GET", 1),
@@ -168,9 +175,11 @@ class Database:
             if command == name and len(args) != count:
                 raise ValueError("wrong number of arguments")
 
-        # ==========================================
-        # BASIC COMMANDS
-        # ==========================================
+    def execute(self, command, args):
+        """Execute a database command."""
+        command = command.upper()
+
+        self.validate_arguments(command, args)
 
         if command == "SET":
             self.put(args[0], "string", args[1])
@@ -178,52 +187,52 @@ class Database:
 
         if command == "GET":
             entry = self.lookup(args[0], "string")
-            return entry.value if entry else "(nil)"
-
-        # ==========================================
-        # DELETION AND EXISTENCE
-        # ==========================================
+            return entry.value if entry else "ERR not found"
 
         if command == "DEL":
             exists = self.active.get(args[0]) is not None
+
             self.write([["del", args[0]]])
+
             return str(int(exists))
 
         if command == "EXISTS":
-            return str(int(self.active.get(args[0]) is not None))
-
-        # ==========================================
-        # MULTIPLE OPERATIONS
-        # ==========================================
+            exists = self.active.get(args[0]) is not None
+            return str(int(exists))
 
         if command == "MSET":
             if not args or len(args) % 2:
                 raise ValueError("expected key/value pairs")
 
-            self.write(
-                [
-                    ["put", args[i], "string", args[i + 1], None]
-                    for i in range(0, len(args), 2)
-                ]
-            )
+            operations = [
+                ["put", args[i], "string", args[i + 1], None]
+                for i in range(0, len(args), 2)
+            ]
 
+            self.write(operations)
             return "OK"
 
         if command == "MGET":
             if not args:
                 raise ValueError("expected keys")
 
-            return " ".join(self.execute("GET", [key]) for key in args)
+            results = []
 
-        # ==========================================
-        # EXPIRATION
-        # ==========================================
+            for key in args:
+                entry = self.active.get(key)
+
+                if entry is None or entry.kind != "string":
+                    results.append("ERR not found")
+                else:
+                    results.append(str(entry.value))
+
+            return "\n".join(results)
 
         if command == "EXPIRE":
             seconds = int(args[1])
             entry = self.active.get(args[0])
 
-            if not entry:
+            if entry is None:
                 return "0"
 
             if seconds <= 0:
@@ -242,35 +251,26 @@ class Database:
         if command == "TTL":
             entry = self.active.get(args[0])
 
-            if not entry:
+            if entry is None:
                 return "-2"
 
             if entry.expires is None:
                 return "-1"
 
-            return str(
-                max(
-                    0,
-                    math.ceil(entry.expires - time.time()),
-                )
-            )
+            remaining = math.ceil(entry.expires - time.time())
 
-        # ==========================================
-        # RANGE QUERIES
-        # ==========================================
+            return str(max(0, remaining))
 
         if command == "RANGE":
-            return " ".join(
-                sorted(
-                    entry.key
-                    for entry in self.active.entries
-                    if args[0] <= entry.key <= args[1] and self.active.get(entry.key)
-                )
+            start, end = args
+
+            keys = sorted(
+                entry.key
+                for entry in self.active.entries
+                if start <= entry.key <= end and self.active.get(entry.key) is not None
             )
 
-        # ==========================================
-        # TRANSACTIONS
-        # ==========================================
+            return "\n".join(keys + ["END"])
 
         if command == "BEGIN":
             if self.pending is not None:
@@ -288,16 +288,14 @@ class Database:
             if command == "COMMIT":
                 self.persist(self.pending)
 
-            self.pending = self.staged = None
+            self.pending = None
+            self.staged = None
 
             return "OK"
 
-        # ==========================================
-        # HASH COMMANDS
-        # ==========================================
-
         if command in ("HSET", "HGET", "HGETALL"):
             entry = self.lookup(args[0], "hash")
+
             fields = copy.deepcopy(entry.value) if entry else []
 
             if command == "HGETALL":
@@ -322,7 +320,12 @@ class Database:
 
                     return "0"
 
-            fields.append([args[1], args[2]])
+            fields.append(
+                [
+                    args[1],
+                    args[2],
+                ]
+            )
 
             self.put(
                 args[0],
@@ -333,23 +336,28 @@ class Database:
 
             return "1"
 
-        # ==========================================
-        # LIST COMMANDS
-        # ==========================================
-
         if command in ("LPUSH", "RPUSH", "LRANGE"):
             entry = self.lookup(args[0], "list")
+
             values = list(entry.value) if entry else []
 
             if command == "LRANGE":
                 start = int(args[1])
                 stop = int(args[2])
-                n = len(values)
+                length = len(values)
 
-                start = max(0, n + start) if start < 0 else start
-                stop = n + stop if stop < 0 else stop
+                if start < 0:
+                    start = max(0, length + start)
 
-                return " ".join(values[start : stop + 1]) if stop >= start else ""
+                if stop < 0:
+                    stop = length + stop
+
+                stop = min(stop, length - 1)
+
+                if stop < start or start >= length:
+                    return ""
+
+                return "\n".join(values[start : stop + 1])
 
             if command == "LPUSH":
                 values.insert(0, args[1])
@@ -366,16 +374,19 @@ class Database:
 
             return str(len(values))
 
-        # ==========================================
-        # COUNTERS
-        # ==========================================
-
         if command in ("INCR", "DECR"):
-            entry = self.lookup(args[0], "string")
+            entry = self.lookup(
+                args[0],
+                "string",
+            )
 
             number = int(entry.value) if entry else 0
 
-            number += 1 if command == "INCR" else -1
+            if command == "INCR":
+                number += 1
+
+            else:
+                number -= 1
 
             self.put(
                 args[0],
@@ -386,12 +397,9 @@ class Database:
 
             return str(number)
 
-        # ==========================================
-        # DATABASE MANAGEMENT
-        # ==========================================
-
         if command == "FLUSHDB":
             self.write([["clear"]])
+
             return "OK"
 
         if command == "EXIT":
@@ -401,19 +409,30 @@ class Database:
 
 
 def main():
-    """Accept commands from STDIN and respond using STDOUT."""
+    """Process standard input and output."""
 
-    db = Database()
+    try:
+        database = Database()
+
+    except (OSError, ValueError) as error:
+        print(
+            f"ERR database initialization failed: {error}",
+            flush=True,
+        )
+        return
 
     try:
         for line in sys.stdin:
             try:
-                parts = shlex.split(line, comments=False)
+                parts = shlex.split(
+                    line,
+                    comments=False,
+                )
 
                 if not parts:
                     continue
 
-                result = db.execute(
+                result = database.execute(
                     parts[0],
                     parts[1:],
                 )
@@ -423,11 +442,23 @@ def main():
 
                 print(result, flush=True)
 
-            except ValueError as error:
-                print(f"ERR {error}", flush=True)
+            except (ValueError, TypeError, IndexError) as error:
+                print(
+                    f"ERR {error}",
+                    flush=True,
+                )
+
+            except OSError:
+                print(
+                    "ERR storage operation failed",
+                    flush=True,
+                )
+
+    except KeyboardInterrupt:
+        pass
 
     finally:
-        db.close()
+        database.close()
 
 
 if __name__ == "__main__":
